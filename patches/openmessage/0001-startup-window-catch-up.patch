@@ -1,0 +1,50 @@
+diff --git a/cmd/google_supervisor.go b/cmd/google_supervisor.go
+index ce338c8..992784e 100644
+--- a/cmd/google_supervisor.go
++++ b/cmd/google_supervisor.go
+@@ -566,8 +566,45 @@ func startGoogleBackfill(a *app.App, logger zerolog.Logger) {
+ 		} else if smsCount == 0 {
+ 			logger.Info().Msg("No cached SMS history found; starting deep startup backfill")
+ 			a.DeepBackfill()
++		} else if since, ok := startupCatchUpSince(a, logger); ok && a.StartGoogleWindowBackfill(since) {
++			logger.Info().Time("since", since).Msg("Startup catch-up: re-fetching every thread with activity since the newest cached message")
+ 		} else {
+ 			runShallowBackfill()
+ 		}
+ 	}
+ }
++
++// startupCatchUpMargin and startupCatchUpMaxAge bound the startup catch-up
++// window: it starts a little before the newest cached message (to cover
++// messages the phone stamped slightly out of order) and never reaches back
++// further than a full deep backfill would be cheaper.
++const (
++	startupCatchUpMargin = time.Hour
++	startupCatchUpMaxAge = 90 * 24 * time.Hour
++)
++
++// startupCatchUpSince picks where the startup catch-up starts: just before the
++// newest cached Google message, i.e. where the server last had a working link.
++// Nothing new can have been stored since then (the server was stopped, or the
++// link was logged out and is only now re-paired), so a window backfill from
++// there fills exactly the threads that changed, however many there are and
++// however busy, instead of the fixed top-100-by-20 shallow pass.
++func startupCatchUpSince(a *app.App, logger zerolog.Logger) (time.Time, bool) {
++	latestMS, err := a.Store.LatestTimestamp("sms")
++	if err != nil || latestMS <= 0 {
++		if err != nil {
++			logger.Warn().Err(err).Msg("Startup catch-up: could not read newest cached message")
++		}
++		return time.Time{}, false
++	}
++	now := time.Now()
++	latest := time.UnixMilli(latestMS)
++	if latest.After(now) {
++		latest = now
++	}
++	since := latest.Add(-startupCatchUpMargin)
++	if floor := now.Add(-startupCatchUpMaxAge); since.Before(floor) {
++		since = floor
++	}
++	return since, true
++}

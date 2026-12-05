@@ -51,7 +51,7 @@ var adminTools = []adminTool{
 	},
 	{
 		Name:        "server_resync",
-		Description: "Re-download the user's full text history from the phone (20-60 minutes; the phone should stay unlocked and on Wi-Fi). Use when old messages are missing. Tell the user before running it.",
+		Description: "Re-download the user's full text history from the phone (20-60 minutes; the phone should stay unlocked and on Wi-Fi). Rarely needed: after any restart, update or re-link, the server already catches up on its own by re-fetching every thread with activity since the last message it had (see "Window backfill complete" in server_status). Use this only when older history is missing or looks corrupted. Tell the user before running it.",
 		Schema:      map[string]any{"type": "object", "properties": map[string]any{}},
 		Wait:        10 * time.Second,
 	},

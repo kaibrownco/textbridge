@@ -52,7 +52,11 @@ jobs:
           grep -q PrivateAPIConfirmation gm/pkg/libgm/pair_google.go
           (cd gm && go vet ./pkg/libgm/...)
           (cd upstream && go mod edit -replace "go.mau.fi/mautrix-gmessages=../gm")
+          # Our own OpenMessage patches (e.g. the smart catch-up on startup).
+          for p in patches/openmessage/*.patch; do git -C upstream apply "$PWD/$p"; done
+          grep -q startupCatchUpSince upstream/cmd/google_supervisor.go
           cd upstream
+          go vet ./cmd/
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
             -ldflags "-s -w -X main.version=textbridge-${commit:0:7}" -o ../dist/openmessage .
       - name: Build gateway
