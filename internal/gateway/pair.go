@@ -33,15 +33,16 @@ textarea{height:140px;font-family:ui-monospace,monospace;font-size:.8rem}
 button{width:100%;font-size:1.05rem;padding:12px;border:0;border-radius:8px;background:#1a73e8;color:#fff}
 ol{padding-left:1.2em}li{margin:.35em 0}.err{color:#b00020}.ok{color:#137333}
 .emoji{font-size:5rem;text-align:center;margin:.2em 0}.muted{color:#666;font-size:.9rem}
+code{word-break:break-all;user-select:all;font-size:.85rem;background:#f1f3f4;padding:2px 4px;border-radius:4px}
 </style></head><body>
 {{if eq .View "form"}}
 <h1>Link your phone</h1>
 <ol>
 <li>Get the cookie from <b>Safari or Firefox</b>, not Chrome (Chrome ties the sign-in to itself and the link dies within hours). This page itself can be open in any browser.</li>
 <li>One time: install the free <b>Cookie-Editor</b> extension (cookie-editor.com, for Safari or Firefox) and allow it in private windows.</li>
-<li>Open a <b>private window</b>, go to <b>messages.google.com/web</b> and sign in with the Google account your phone uses.</li>
-<li>Click the Cookie-Editor icon › <b>Export</b> › <b>Header String</b>. That copies everything needed.</li>
-<li>Paste it below. Keep Google Messages open on your phone so you can tap the emoji.</li>
+<li>Open a <b>private window</b> and paste this address into it:<br><code>https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config</code><br>Sign in with the Google account your phone uses. You end up on a page of code-like text on messages.google.com; that's expected. Don't open anything else in that window.</li>
+<li>On that page, click the Cookie-Editor icon › <b>Export</b> › <b>Header String</b>. That copies everything needed.</li>
+<li>Paste it below, then <b>close the private window</b> (just close it, don't sign out). Keep Google Messages open on your phone so you can tap the emoji.</li>
 </ol>
 <p class="muted">No extension? Developer tools work too: Network tab, reload, click the first messages.google.com request, copy the whole <b>Cookie</b> request header.</p>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
@@ -50,14 +51,14 @@ ol{padding-left:1.2em}li{margin:.35em 0}.err{color:#b00020}.ok{color:#137333}
 <input type="password" name="passphrase" autocomplete="current-password" required placeholder="textbridge passphrase">
 <button type="submit">Link phone</button>
 </form>
-<p class="muted">Afterwards, close that private window but don't sign out of it.</p>
+<p class="muted">Close the private window as soon as you've copied the cookie: while it's open it keeps renewing the same sign-in and can knock the server's copy out.</p>
 {{else if eq .View "waiting"}}
 <h1>Connecting…</h1><p>Getting a code from Google. Keep Google Messages open on your phone.</p>
 {{else if eq .View "emoji"}}
 <h1>Tap this on your phone</h1><div class="emoji">{{.Emoji}}</div>
 <p>Google Messages on your phone is showing a few emoji. Tap this one.</p>
 {{else if eq .View "success"}}
-<h1 class="ok">Phone linked ✓</h1><p>Your texts are syncing in the background. You can close this page, and the private window too (don't sign out of it).</p>
+<h1 class="ok">Phone linked ✓</h1><p>Your texts are syncing in the background. You can close this page. If the private window is still open, close it now (don't sign out).</p>
 {{else}}
 <h1 class="err">That didn't work</h1><p>{{.Error}}</p><p><a href="/pair">Try again</a> with a fresh cookie.</p>
 {{end}}
@@ -164,7 +165,7 @@ func (s *Server) handlePairPost(w http.ResponseWriter, r *http.Request) {
 	}
 	cookie := normalizeCookie(r.PostForm.Get("cookie"))
 	if !cookieLooksRight(cookie) {
-		s.renderPair(w, 400, map[string]any{"View": "form", "Error": "That doesn't look like a complete Google Messages sign-in. It needs SID, HSID, SSID, APISID, SAPISID and OSID. Make sure you're signed in on messages.google.com/web (not another Google page), then export from Cookie-Editor as Header String, or copy the Cookie request header from the Network tab."})
+		s.renderPair(w, 400, map[string]any{"View": "form", "Error": "That doesn't look like a complete Google Messages sign-in. It needs SID, HSID, SSID, APISID, SAPISID and OSID. Sign in through the AccountChooser link in step 3 and export while the window shows the messages.google.com/web/config page (not another Google page), using Cookie-Editor's Header String, or copy the Cookie request header from the Network tab."})
 		return
 	}
 	dir := s.pairDir()

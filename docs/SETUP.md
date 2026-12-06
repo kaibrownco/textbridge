@@ -69,11 +69,15 @@ It takes a few minutes. At the end it prints:
 Open **`<your connector URL without /mcp>/pair`** (for example
 `https://35-252-173-21.sslip.io/pair`) and follow the steps on the page. In short: install the free
 **Cookie-Editor** extension (cookie-editor.com) in **Safari or Firefox**
-(not Chrome) and allow it in private windows; open a private window and
-sign in at messages.google.com/web; click Cookie-Editor › Export ›
-**Header String**; paste that into the page with your passphrase; tap the
-emoji the page shows. (Copying the `Cookie` request header from the
-developer tools' Network tab works too.)
+(not Chrome) and allow it in private windows; in a private window, open
+`https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config`
+and sign in with the Google account your phone uses (you land on a page of
+code-like text; don't browse anywhere else in that window); on that page
+click Cookie-Editor › Export › **Header String**; paste that into the page
+with your passphrase; **close the private window** (don't sign out; an open
+window keeps renewing the same sign-in); tap the emoji the page shows.
+(Copying the `Cookie` request header from the developer tools' Network tab
+works too.)
 
 **Don't get the cookie from Chrome.** (The /pair page itself can be open
 in any browser, so Claude in Chrome can fill in the passphrase there.) Chrome binds Google sign-ins to itself
@@ -81,7 +85,8 @@ in any browser, so Claude in Chrome can fill in the passphrase there.) Chrome bi
 working on the server within a couple of hours.
 
 Your normal Messages for web keeps working: textbridge links as a tablet,
-which has its own slot. Your text history then syncs in the background.
+which has its own slot. Your text history then syncs in the background,
+and the server keeps the Google sign-in fresh by itself.
 
 If texts ever stop coming through, use the same page to re-link.
 (`sudo textbridge pair` on the server does the same thing from a terminal.)
