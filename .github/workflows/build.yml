@@ -50,7 +50,9 @@ jobs:
           git -C gm checkout --quiet "$gm_ref"
           for p in patches/gmessages/*.patch; do git -C gm apply "$PWD/$p"; done
           grep -q PrivateAPIConfirmation gm/pkg/libgm/pair_google.go
+          grep -q RotateCookies gm/pkg/libgm/rotate.go
           (cd gm && go vet ./pkg/libgm/...)
+          (cd gm && go test -count=1 -run 'RotateCookies|CanRotateCookies|CookieRotateInterval' ./pkg/libgm/)
           (cd upstream && go mod edit -replace "go.mau.fi/mautrix-gmessages=../gm")
           # Our own OpenMessage patches (e.g. the smart catch-up on startup).
           for p in patches/openmessage/*.patch; do git -C upstream apply "$PWD/$p"; done

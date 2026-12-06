@@ -21,7 +21,8 @@ Claude ──https──▶ Caddy ──▶ textbridge-gateway ──▶ OpenMes
   We build it at the commit pinned in [`UPSTREAM`](UPSTREAM), against its
   libgm fork with the small fixes in [`patches/gmessages`](patches/gmessages)
   (currently: the pairing confirmation Google has required since Aug 2026,
-  matching upstream mautrix/gmessages).
+  matching upstream mautrix/gmessages, and Google cookie rotation, which
+  keeps the Google sign-in fresh by itself the way an open browser tab does).
 - **textbridge-gateway** (this repo, Go standard library only) is the lock
   on the door. Claude connects through standard MCP OAuth: dynamic client
   registration, authorization code with PKCE, rotating refresh tokens. You

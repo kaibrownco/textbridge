@@ -1,0 +1,395 @@
+diff --git a/pkg/libgm/client.go b/pkg/libgm/client.go
+index 003ae05..987da3d 100644
+--- a/pkg/libgm/client.go
++++ b/pkg/libgm/client.go
+@@ -134,6 +134,11 @@ type Client struct {
+ 
+ 	GaiaHackyDeviceSwitcher int
+ 
++	cookieRotateLock   sync.Mutex
++	nextCookieRotation time.Time
++	lastCookieRotation time.Time
++	cookieRotateFails  int
++
+ 	PairCallback atomic.Pointer[func(data *gmproto.PairedData)]
+ 
+ 	AuthData *AuthData
+diff --git a/pkg/libgm/longpoll.go b/pkg/libgm/longpoll.go
+index 9766e49..24aad79 100644
+--- a/pkg/libgm/longpoll.go
++++ b/pkg/libgm/longpoll.go
+@@ -332,6 +332,9 @@ func (c *Client) doLongPoll(loggedIn, background bool, onFirstConnect func()) bo
+ 			log:               &log,
+ 			client:            c,
+ 		}).Loop()
++		if !background && c.canRotateCookies() {
++			go c.cookieRotationLoop(stopDittoPinger, &log)
++		}
+ 	}
+ 
+ 	errorCount := 1
+diff --git a/pkg/libgm/rotate.go b/pkg/libgm/rotate.go
+new file mode 100644
+index 0000000..45d183a
+--- /dev/null
++++ b/pkg/libgm/rotate.go
+@@ -0,0 +1,224 @@
++package libgm
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/rs/zerolog"
++
++	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
++	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
++)
++
++// Google expects a signed-in web session to rotate its cookies (notably
++// __Secure-1PSIDTS) every few minutes, the way the accounts.google.com
++// scripts in a real browser tab do. A Google account (Gaia) session whose
++// cookies are never rotated stops working after a couple of hours with
++// HTTP 401. The rotation loop below keeps such a session fresh.
++
++var rotateCookiesURL = "https://accounts.google.com/RotateCookies"
++
++const rotateCookiesBody = `[000,"-0000000000000000000"]`
++
++const (
++	defaultCookieRotateInterval = 10 * time.Minute
++	minCookieRotateInterval     = 1 * time.Minute
++	maxCookieRotateInterval     = 1 * time.Hour
++	firstCookieRotateDelay      = 30 * time.Second
++	maxCookieRotateBackoff      = 10 * time.Minute
++	cookieRotateTimeout         = 30 * time.Second
++)
++
++var hfcrRegex = regexp.MustCompile(`"identity\.hfcr"\s*,\s*(\d+)`)
++
++// canRotateCookies reports whether this is a Google account session with
++// cookies. QR-paired sessions have no cookies and nothing to rotate.
++func (c *Client) canRotateCookies() bool {
++	ad := c.AuthData
++	if ad == nil || !ad.IsGoogleAccount() {
++		return false
++	}
++	ad.CookiesLock.RLock()
++	defer ad.CookiesLock.RUnlock()
++	return len(ad.Cookies) > 0
++}
++
++// cookieRotationLoop rotates the session cookies until stop is closed: once
++// soon after connecting, then at the interval Google asks for. The schedule
++// lives on the client, so a reconnect continues it instead of restarting it.
++// Failures are logged and retried with backoff; they never disconnect.
++func (c *Client) cookieRotationLoop(stop <-chan struct{}, log *zerolog.Logger) {
++	ctx, cancel := context.WithCancel(log.WithContext(context.Background()))
++	defer cancel()
++	go func() {
++		select {
++		case <-stop:
++			cancel()
++		case <-ctx.Done():
++		}
++	}()
++	for {
++		if !c.canRotateCookies() {
++			return
++		}
++		c.cookieRotateLock.Lock()
++		next := c.nextCookieRotation
++		c.cookieRotateLock.Unlock()
++		if next.IsZero() {
++			next = time.Now().Add(firstCookieRotateDelay)
++		}
++		timer := time.NewTimer(time.Until(next))
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			return
++		case <-timer.C:
++		}
++		c.rotateCookiesScheduled(ctx)
++	}
++}
++
++// rotateCookiesScheduled runs one rotation if it is due and sets the time of
++// the next one. Rotations never run less than a minute apart, even when
++// several loops overlap during a reconnect.
++func (c *Client) rotateCookiesScheduled(ctx context.Context) {
++	c.cookieRotateLock.Lock()
++	defer c.cookieRotateLock.Unlock()
++	now := time.Now()
++	if !c.nextCookieRotation.IsZero() && now.Before(c.nextCookieRotation) {
++		return
++	}
++	if !c.lastCookieRotation.IsZero() && now.Sub(c.lastCookieRotation) < minCookieRotateInterval {
++		c.nextCookieRotation = c.lastCookieRotation.Add(minCookieRotateInterval)
++		return
++	}
++	c.lastCookieRotation = now
++	interval, err := c.RotateCookies(ctx)
++	if err != nil {
++		if ctx.Err() != nil {
++			// Stopped mid-request: try again soon after the next connect.
++			c.nextCookieRotation = time.Time{}
++			return
++		}
++		c.cookieRotateFails++
++		backoff := minCookieRotateInterval << min(c.cookieRotateFails-1, 4)
++		backoff = min(backoff, maxCookieRotateBackoff)
++		c.nextCookieRotation = time.Now().Add(backoff)
++		zerolog.Ctx(ctx).Warn().Err(err).
++			Int("failures", c.cookieRotateFails).
++			Dur("retry_in", backoff).
++			Msg("Failed to rotate Google cookies")
++		return
++	}
++	c.cookieRotateFails = 0
++	c.nextCookieRotation = time.Now().Add(interval)
++}
++
++// RotateCookiesError is returned by RotateCookies when Google answers with a
++// non-2xx status.
++type RotateCookiesError struct {
++	StatusCode int
++}
++
++func (e RotateCookiesError) Error() string {
++	return fmt.Sprintf("RotateCookies returned HTTP %d", e.StatusCode)
++}
++
++// RotateCookies asks accounts.google.com to rotate the session cookies, stores
++// the new ones in AuthData, and fires AuthTokenRefreshed if any changed so
++// the caller saves them. It returns how long to wait before the next rotation.
++func (c *Client) RotateCookies(ctx context.Context) (time.Duration, error) {
++	log := zerolog.Ctx(ctx)
++	if !c.canRotateCookies() {
++		return defaultCookieRotateInterval, fmt.Errorf("not a Google account session with cookies")
++	}
++	ctx, cancel := context.WithTimeout(ctx, cookieRotateTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rotateCookiesURL, strings.NewReader(rotateCookiesBody))
++	if err != nil {
++		return 0, fmt.Errorf("failed to prepare request: %w", err)
++	}
++	c.AuthData.AddCookiesToRequest(req)
++	// AddCookiesToRequest signs for messages.google.com; this request is to
++	// accounts.google.com, which only needs the cookies.
++	req.Header.Del("Authorization")
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Origin", "https://accounts.google.com")
++	req.Header.Set("User-Agent", util.UserAgent)
++	req.Header.Set("Accept", "*/*")
++	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
++
++	resp, err := c.http.Do(req)
++	if err != nil {
++		return 0, fmt.Errorf("request failed: %w", err)
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
++	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++		return 0, RotateCookiesError{StatusCode: resp.StatusCode}
++	}
++	changed := c.mergeRotatedCookies(resp.Cookies())
++	interval := parseCookieRotateInterval(body)
++	log.Debug().
++		Int("status_code", resp.StatusCode).
++		Strs("changed_cookies", changed).
++		Dur("next_rotation_in", interval).
++		Msg("Rotated Google cookies")
++	if len(changed) > 0 {
++		c.triggerEvent(&events.AuthTokenRefreshed{})
++	}
++	return interval, nil
++}
++
++// mergeRotatedCookies stores the .google.com cookies from a RotateCookies
++// response and returns the names (never the values) of those that changed.
++// Cookies scoped to accounts.google.com alone and deletions are ignored: the
++// cookie map is sent to messages.google.com too.
++func (c *Client) mergeRotatedCookies(cookies []*http.Cookie) []string {
++	ad := c.AuthData
++	ad.CookiesLock.Lock()
++	defer ad.CookiesLock.Unlock()
++	if ad.Cookies == nil {
++		return nil
++	}
++	now := time.Now()
++	var changed []string
++	for _, cookie := range cookies {
++		if cookie.Name == "" || cookie.Value == "" || cookie.MaxAge < 0 {
++			continue
++		}
++		if !cookie.Expires.IsZero() && cookie.Expires.Before(now) {
++			continue
++		}
++		if strings.TrimPrefix(strings.ToLower(cookie.Domain), ".") != "google.com" {
++			continue
++		}
++		if ad.Cookies[cookie.Name] != cookie.Value {
++			ad.Cookies[cookie.Name] = cookie.Value
++			changed = append(changed, cookie.Name)
++		}
++	}
++	return changed
++}
++
++// parseCookieRotateInterval reads the next rotation interval from a
++// RotateCookies response, e.g. [["identity.hfcr",600],...], clamped to
++// 1 minute .. 1 hour, defaulting to 10 minutes.
++func parseCookieRotateInterval(body []byte) time.Duration {
++	match := hfcrRegex.FindSubmatch(body)
++	if match == nil {
++		return defaultCookieRotateInterval
++	}
++	seconds, err := strconv.Atoi(string(match[1]))
++	if err != nil {
++		return defaultCookieRotateInterval
++	}
++	interval := time.Duration(seconds) * time.Second
++	return max(minCookieRotateInterval, min(interval, maxCookieRotateInterval))
++}
+diff --git a/pkg/libgm/rotate_test.go b/pkg/libgm/rotate_test.go
+new file mode 100644
+index 0000000..b7cccad
+--- /dev/null
++++ b/pkg/libgm/rotate_test.go
+@@ -0,0 +1,129 @@
++package libgm
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/rs/zerolog"
++
++	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
++)
++
++func newRotateTestClient(cookies map[string]string) (*Client, *int) {
++	ad := NewAuthData()
++	ad.DestRegID = uuid.New()
++	ad.Cookies = cookies
++	cli := NewClient(ad, nil, zerolog.Nop())
++	refreshed := 0
++	cli.SetEventHandler(func(evt any) {
++		if _, ok := evt.(*events.AuthTokenRefreshed); ok {
++			refreshed++
++		}
++	})
++	return cli, &refreshed
++}
++
++func TestRotateCookies(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, _ := io.ReadAll(r.Body)
++		if r.Method != http.MethodPost || string(body) != rotateCookiesBody {
++			t.Errorf("unexpected request %s %q", r.Method, body)
++		}
++		if r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != "https://accounts.google.com" {
++			t.Errorf("unexpected headers %v", r.Header)
++		}
++		if r.Header.Get("Authorization") != "" {
++			t.Errorf("Authorization header should not be sent")
++		}
++		if c, err := r.Cookie("__Secure-1PSIDTS"); err != nil || c.Value != "old" {
++			t.Errorf("missing __Secure-1PSIDTS cookie: %v", err)
++		}
++		http.SetCookie(w, &http.Cookie{Name: "__Secure-1PSIDTS", Value: "new", Domain: ".google.com", Path: "/"})
++		http.SetCookie(w, &http.Cookie{Name: "__Host-1PLSID", Value: "x", Path: "/"})
++		http.SetCookie(w, &http.Cookie{Name: "SID", Value: "", Domain: ".google.com", MaxAge: -1})
++		_, _ = io.WriteString(w, ")]}'\n[[\"identity.hfcr\",900],[\"di\",42]]")
++	}))
++	defer srv.Close()
++	oldURL := rotateCookiesURL
++	rotateCookiesURL = srv.URL
++	defer func() { rotateCookiesURL = oldURL }()
++
++	cli, refreshed := newRotateTestClient(map[string]string{"SID": "sid", "SAPISID": "sap", "__Secure-1PSIDTS": "old"})
++	interval, err := cli.RotateCookies(context.Background())
++	if err != nil {
++		t.Fatalf("RotateCookies: %v", err)
++	}
++	if interval != 900*time.Second {
++		t.Errorf("interval = %v, want 15m", interval)
++	}
++	if got := cli.AuthData.Cookies["__Secure-1PSIDTS"]; got != "new" {
++		t.Errorf("__Secure-1PSIDTS = %q, want new", got)
++	}
++	if got := cli.AuthData.Cookies["SID"]; got != "sid" {
++		t.Errorf("SID = %q, deletion should be ignored", got)
++	}
++	if _, ok := cli.AuthData.Cookies["__Host-1PLSID"]; ok {
++		t.Errorf("host-only accounts cookie should not be stored")
++	}
++	if *refreshed != 1 {
++		t.Errorf("AuthTokenRefreshed fired %d times, want 1", *refreshed)
++	}
++}
++
++func TestRotateCookiesHTTPError(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusUnauthorized)
++	}))
++	defer srv.Close()
++	oldURL := rotateCookiesURL
++	rotateCookiesURL = srv.URL
++	defer func() { rotateCookiesURL = oldURL }()
++
++	cli, refreshed := newRotateTestClient(map[string]string{"SID": "sid"})
++	_, err := cli.RotateCookies(context.Background())
++	if rerr, ok := err.(RotateCookiesError); !ok || rerr.StatusCode != http.StatusUnauthorized {
++		t.Fatalf("err = %v, want RotateCookiesError 401", err)
++	}
++	if *refreshed != 0 {
++		t.Errorf("AuthTokenRefreshed fired on failure")
++	}
++
++	// A failure backs off for at least a minute.
++	cli.rotateCookiesScheduled(context.Background())
++	if wait := time.Until(cli.nextCookieRotation); wait < 50*time.Second {
++		t.Errorf("next rotation in %v, want >= 1m backoff", wait)
++	}
++}
++
++func TestCanRotateCookies(t *testing.T) {
++	cli, _ := newRotateTestClient(map[string]string{"SID": "sid"})
++	if !cli.canRotateCookies() {
++		t.Error("Google session with cookies should rotate")
++	}
++	cli, _ = newRotateTestClient(nil)
++	if cli.canRotateCookies() {
++		t.Error("session without cookies should not rotate")
++	}
++	qr := NewClient(NewAuthData(), nil, zerolog.Nop())
++	if qr.canRotateCookies() {
++		t.Error("QR session should not rotate")
++	}
++}
++
++func TestParseCookieRotateInterval(t *testing.T) {
++	for body, want := range map[string]time.Duration{
++		`[["identity.hfcr",600]]`:   10 * time.Minute,
++		`[["identity.hfcr", 5]]`:    time.Minute,
++		`[["identity.hfcr",99999]]`: time.Hour,
++		`garbage`:                   10 * time.Minute,
++	} {
++		if got := parseCookieRotateInterval([]byte(body)); got != want {
++			t.Errorf("parseCookieRotateInterval(%s) = %v, want %v", body, got, want)
++		}
++	}
++}
