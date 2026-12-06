@@ -1,8 +1,8 @@
 diff --git a/pkg/libgm/client.go b/pkg/libgm/client.go
-index 003ae05..987da3d 100644
+index 003ae05..63fc22f 100644
 --- a/pkg/libgm/client.go
 +++ b/pkg/libgm/client.go
-@@ -134,6 +134,11 @@ type Client struct {
+@@ -134,6 +134,12 @@ type Client struct {
  
  	GaiaHackyDeviceSwitcher int
  
@@ -10,6 +10,7 @@ index 003ae05..987da3d 100644
 +	nextCookieRotation time.Time
 +	lastCookieRotation time.Time
 +	cookieRotateFails  int
++	cookieRotation     cookieRotationState
 +
  	PairCallback atomic.Pointer[func(data *gmproto.PairedData)]
  
@@ -30,10 +31,10 @@ index 9766e49..24aad79 100644
  	errorCount := 1
 diff --git a/pkg/libgm/rotate.go b/pkg/libgm/rotate.go
 new file mode 100644
-index 0000000..45d183a
+index 0000000..ddd06e2
 --- /dev/null
 +++ b/pkg/libgm/rotate.go
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,747 @@
 +package libgm
 +
 +import (
@@ -41,10 +42,14 @@ index 0000000..45d183a
 +	"fmt"
 +	"io"
 +	"net/http"
++	"net/url"
 +	"regexp"
++	"slices"
 +	"strconv"
 +	"strings"
++	"sync"
 +	"time"
++	"unicode"
 +
 +	"github.com/rs/zerolog"
 +
@@ -57,10 +62,34 @@ index 0000000..45d183a
 +// scripts in a real browser tab do. A Google account (Gaia) session whose
 +// cookies are never rotated stops working after a couple of hours with
 +// HTTP 401. The rotation loop below keeps such a session fresh.
++//
++// Google does not document the endpoint, and clients that call it headless
++// disagree on the exact request, so RotateCookies tries a short list of
++// request variants (see rotateVariants) and keeps using the first one that
++// gets a fresh __Secure-1PSIDTS back.
 +
-+var rotateCookiesURL = "https://accounts.google.com/RotateCookies"
++var (
++	rotateCookiesURL     = "https://accounts.google.com/RotateCookies"
++	rotateCookiesPageURL = "https://accounts.google.com/RotateCookiesPage"
++)
 +
-+const rotateCookiesBody = `[000,"-0000000000000000000"]`
++const (
++	// The body headless clients send: the fields of the browser's request
++	// (see rotatePageParams.body) with placeholder values. "000" is how the
++	// first headless implementations wrote it; it is not valid JSON, so the
++	// newer variants send the same request with a plain 0.
++	legacyRotateCookiesBody = `[000,"-0000000000000000000"]`
++	rotateCookiesBody       = `[0,"-0000000000000000000"]`
++
++	// The iframe messages.google.com/web loads to rotate the cookies.
++	rotateCookiesPageQuery = "og_pid=504&rot=3&origin=https%3A%2F%2Fmessages.google.com&exp_id=0"
++	messagesOrigin         = "https://messages.google.com"
++	accountsOrigin         = "https://accounts.google.com"
++
++	// Sessions are paired from a private Safari window, so the requests that
++	// imitate that browser say they come from Safari.
++	safariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15"
++)
 +
 +const (
 +	defaultCookieRotateInterval = 10 * time.Minute
@@ -69,9 +98,38 @@ index 0000000..45d183a
 +	firstCookieRotateDelay      = 30 * time.Second
 +	maxCookieRotateBackoff      = 10 * time.Minute
 +	cookieRotateTimeout         = 30 * time.Second
++	rotateBodySnippetLength     = 200
 +)
 +
-+var hfcrRegex = regexp.MustCompile(`"identity\.hfcr"\s*,\s*(\d+)`)
++var (
++	hfcrRegex = regexp.MustCompile(`"identity\.hfcr"\s*,\s*(\d+)`)
++	// init('-1003125446926745412', 504.0, 0.0, 0.0, 600.0) in the
++	// RotateCookiesPage HTML: token, og_pid, two more body fields, interval.
++	rotatePageInitRegex = regexp.MustCompile(`\binit\(\s*(?:'|"|\\x27|\\u0027|\\x22|&#39;|&quot;)(-?\d+)(?:'|"|\\x27|\\u0027|\\x22|&#39;|&quot;)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)`)
++	// Anything in a logged response body that could be a token or cookie value.
++	tokenLikeRegex = regexp.MustCompile(`[A-Za-z0-9_\-+/=.%:]{20,}|-?\d{10,}`)
++)
++
++// Cookies stored in AuthData that are scoped to messages.google.com alone. A
++// browser never sends them to accounts.google.com.
++var messagesHostOnlyCookies = []string{"OSID", "__Secure-OSID"}
++
++// The session cookies Gemini-API style clients send, and nothing else.
++var psidCookies = []string{"__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-3PSID", "__Secure-3PSIDTS"}
++
++// cookieRotationState is what RotateCookies remembers between calls.
++type cookieRotationState struct {
++	lock sync.Mutex
++	// preferred is the variant that last worked; it is tried first.
++	preferred string
++	// announced is the variant whose success was last logged at INFO.
++	announced string
++	// accountsCookies holds cookies scoped to accounts.google.com that Google
++	// set during rotation (e.g. __Host-GAPS). They are sent back to
++	// accounts.google.com only, and never stored in AuthData, whose cookies
++	// all go to messages.google.com.
++	accountsCookies map[string]string
++}
 +
 +// canRotateCookies reports whether this is a Google account session with
 +// cookies. QR-paired sessions have no cookies and nothing to rotate.
@@ -156,14 +214,89 @@ index 0000000..45d183a
 +	c.nextCookieRotation = time.Now().Add(interval)
 +}
 +
-+// RotateCookiesError is returned by RotateCookies when Google answers with a
-+// non-2xx status.
++// RotateCookiesError is returned by RotateCookies when no request variant
++// got fresh cookies. Failures has one entry per variant tried, in order.
 +type RotateCookiesError struct {
++	Failures []RotateVariantFailure
++}
++
++// RotateVariantFailure says why one request variant failed. StatusCode is 0
++// when the request got no HTTP answer, or got a 200 without new cookies.
++type RotateVariantFailure struct {
++	Variant    string
++	Step       string
 +	StatusCode int
++	Reason     string
++}
++
++func (f RotateVariantFailure) String() string {
++	if f.StatusCode != 0 {
++		return fmt.Sprintf("%s: %s HTTP %d", f.Variant, f.Step, f.StatusCode)
++	}
++	return fmt.Sprintf("%s: %s %s", f.Variant, f.Step, f.Reason)
 +}
 +
 +func (e RotateCookiesError) Error() string {
-+	return fmt.Sprintf("RotateCookies returned HTTP %d", e.StatusCode)
++	parts := make([]string, len(e.Failures))
++	for i, f := range e.Failures {
++		parts[i] = f.String()
++	}
++	return "RotateCookies failed: " + strings.Join(parts, "; ")
++}
++
++// StatusCodes returns the HTTP status of each failed variant (0 for none).
++func (e RotateCookiesError) StatusCodes() []int {
++	codes := make([]int, len(e.Failures))
++	for i, f := range e.Failures {
++		codes[i] = f.StatusCode
++	}
++	return codes
++}
++
++type rotateVariant struct {
++	name string
++	run  func(r *rotateAttempt) (time.Duration, *RotateVariantFailure)
++}
++
++// rotateVariants are the ways of asking Google for fresh cookies, in the
++// order they are tried when none has worked yet:
++//
++//  1. psid-only: what Gemini-API sends: only the __Secure-[13]PSID(TS)
++//     session cookies, Content-Type and Origin headers.
++//  2. browser: what a Safari tab on messages.google.com does: load the
++//     RotateCookiesPage iframe, read the token and og_pid from its init(...)
++//     call, then POST them to RotateCookies like the page's script does, with
++//     every cookie a browser would send to accounts.google.com.
++//  3. google-domain: the plain POST with every .google.com cookie (but not
++//     the messages.google.com host-only OSID cookies) plus the
++//     accounts.google.com cookies rotation got back.
++//  4. legacy: the original implementation: every stored cookie, including
++//     the OSID cookies, and libgm's Chrome user agent.
++var rotateVariants = []rotateVariant{
++	{name: "psid-only", run: (*rotateAttempt).psidOnly},
++	{name: "browser", run: (*rotateAttempt).browser},
++	{name: "google-domain", run: (*rotateAttempt).googleDomain},
++	{name: "legacy", run: (*rotateAttempt).legacy},
++}
++
++// rotateVariantOrder returns the variants to try: the one that last worked
++// first, then the others in their usual order.
++func (c *Client) rotateVariantOrder() []rotateVariant {
++	c.cookieRotation.lock.Lock()
++	preferred := c.cookieRotation.preferred
++	c.cookieRotation.lock.Unlock()
++	order := make([]rotateVariant, 0, len(rotateVariants))
++	for _, v := range rotateVariants {
++		if v.name == preferred {
++			order = append(order, v)
++		}
++	}
++	for _, v := range rotateVariants {
++		if v.name != preferred {
++			order = append(order, v)
++		}
++	}
++	return order
 +}
 +
 +// RotateCookies asks accounts.google.com to rotate the session cookies, stores
@@ -174,65 +307,356 @@ index 0000000..45d183a
 +	if !c.canRotateCookies() {
 +		return defaultCookieRotateInterval, fmt.Errorf("not a Google account session with cookies")
 +	}
-+	ctx, cancel := context.WithTimeout(ctx, cookieRotateTimeout)
-+	defer cancel()
-+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rotateCookiesURL, strings.NewReader(rotateCookiesBody))
-+	if err != nil {
-+		return 0, fmt.Errorf("failed to prepare request: %w", err)
++	attempt := &rotateAttempt{
++		c:   c,
++		ctx: ctx,
++		log: log,
++		http: &http.Client{
++			Transport: c.httpTransport,
++			Timeout:   cookieRotateTimeout,
++			// A redirect (e.g. to a sign-in page) is an answer worth logging,
++			// not something to follow.
++			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++		},
 +	}
-+	c.AuthData.AddCookiesToRequest(req)
++	defer func() {
++		if len(attempt.changed) > 0 {
++			c.triggerEvent(&events.AuthTokenRefreshed{})
++		}
++	}()
++	var failures []RotateVariantFailure
++	for _, variant := range c.rotateVariantOrder() {
++		attempt.variant = variant.name
++		interval, failure := variant.run(attempt)
++		if ctx.Err() != nil {
++			return 0, ctx.Err()
++		}
++		if failure != nil {
++			failure.Variant = variant.name
++			failures = append(failures, *failure)
++			if failure.StatusCode == http.StatusTooManyRequests {
++				// Every variant would be rate limited too.
++				break
++			}
++			continue
++		}
++		if interval == 0 {
++			interval = defaultCookieRotateInterval
++		}
++		c.cookieRotation.lock.Lock()
++		c.cookieRotation.preferred = variant.name
++		announce := c.cookieRotation.announced != variant.name
++		c.cookieRotation.announced = variant.name
++		c.cookieRotation.lock.Unlock()
++		evt := log.Debug()
++		if announce {
++			evt = log.Info()
++		}
++		evt.Str("variant", variant.name).
++			Strs("changed_cookies", attempt.changed).
++			Dur("next_rotation_in", interval).
++			Msg("Rotated Google cookies")
++		return interval, nil
++	}
++	return 0, RotateCookiesError{Failures: failures}
++}
++
++// rotateAttempt is one call of RotateCookies, shared by the variants it tries.
++type rotateAttempt struct {
++	c       *Client
++	ctx     context.Context
++	log     *zerolog.Logger
++	http    *http.Client
++	variant string
++	// changed lists the names of AuthData cookies that changed.
++	changed []string
++}
++
++type rotateResponse struct {
++	status    int
++	body      []byte
++	gotPSIDTS bool
++}
++
++func (r *rotateAttempt) psidOnly() (time.Duration, *RotateVariantFailure) {
++	cookies := r.c.storedCookies(func(name string) bool { return slices.Contains(psidCookies, name) })
++	if _, ok := cookies["__Secure-1PSID"]; !ok {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", Reason: "skipped: no __Secure-1PSID cookie"}
++	}
++	req, err := r.newPost(rotateCookiesBody, safariUserAgent)
++	if err != nil {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", Reason: err.Error()}
++	}
++	addCookies(req, cookies)
++	return r.postRotate(req)
++}
++
++func (r *rotateAttempt) googleDomain() (time.Duration, *RotateVariantFailure) {
++	req, err := r.newPost(rotateCookiesBody, safariUserAgent)
++	if err != nil {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", Reason: err.Error()}
++	}
++	r.c.addAccountsCookies(req)
++	return r.postRotate(req)
++}
++
++func (r *rotateAttempt) legacy() (time.Duration, *RotateVariantFailure) {
++	req, err := r.newPost(legacyRotateCookiesBody, util.UserAgent)
++	if err != nil {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", Reason: err.Error()}
++	}
++	r.c.AuthData.AddCookiesToRequest(req)
 +	// AddCookiesToRequest signs for messages.google.com; this request is to
 +	// accounts.google.com, which only needs the cookies.
 +	req.Header.Del("Authorization")
++	return r.postRotate(req)
++}
++
++func (r *rotateAttempt) browser() (time.Duration, *RotateVariantFailure) {
++	pageURL := rotateCookiesPageURL + "?" + rotateCookiesPageQuery
++	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, pageURL, nil)
++	if err != nil {
++		return 0, &RotateVariantFailure{Step: "RotateCookiesPage", Reason: err.Error()}
++	}
++	req.Header.Set("User-Agent", safariUserAgent)
++	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
++	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
++	req.Header.Set("Referer", messagesOrigin+"/")
++	req.Header.Set("Sec-Fetch-Dest", "iframe")
++	req.Header.Set("Sec-Fetch-Mode", "navigate")
++	req.Header.Set("Sec-Fetch-Site", "same-site")
++	r.c.addAccountsCookies(req)
++	resp, failure := r.do(req, "RotateCookiesPage")
++	if failure != nil {
++		return 0, failure
++	}
++	if resp.status != http.StatusOK {
++		return 0, &RotateVariantFailure{Step: "RotateCookiesPage", StatusCode: resp.status}
++	}
++	params, ok := parseRotateCookiesPage(resp.body)
++	if !ok {
++		r.log.Warn().
++			Str("variant", r.variant).
++			Str("step", "RotateCookiesPage").
++			Str("body", redactBodySnippet(resp.body)).
++			Msg("Google cookie rotation page has no init(...) call")
++		return 0, &RotateVariantFailure{Step: "RotateCookiesPage", Reason: "no init(...) call in page"}
++	}
++
++	post, err := r.newPost(params.body(), safariUserAgent)
++	if err != nil {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", Reason: err.Error()}
++	}
++	post.Header.Set("Referer", pageURL)
++	post.Header.Set("Sec-Fetch-Dest", "empty")
++	post.Header.Set("Sec-Fetch-Mode", "same-origin")
++	post.Header.Set("Sec-Fetch-Site", "same-origin")
++	r.c.addAccountsCookies(post)
++	interval, failure := r.postRotate(post)
++	if failure == nil && interval == 0 {
++		interval = params.Interval
++	}
++	return interval, failure
++}
++
++// newPost prepares a RotateCookies POST without cookies.
++func (r *rotateAttempt) newPost(body, userAgent string) (*http.Request, error) {
++	req, err := http.NewRequestWithContext(r.ctx, http.MethodPost, rotateCookiesURL, strings.NewReader(body))
++	if err != nil {
++		return nil, fmt.Errorf("failed to prepare request: %w", err)
++	}
 +	req.Header.Set("Content-Type", "application/json")
-+	req.Header.Set("Origin", "https://accounts.google.com")
-+	req.Header.Set("User-Agent", util.UserAgent)
++	req.Header.Set("Origin", accountsOrigin)
++	req.Header.Set("User-Agent", userAgent)
 +	req.Header.Set("Accept", "*/*")
 +	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
++	return req, nil
++}
 +
-+	resp, err := c.http.Do(req)
-+	if err != nil {
-+		return 0, fmt.Errorf("request failed: %w", err)
++// postRotate sends a RotateCookies POST. It succeeds only when Google sets a
++// new __Secure-1PSIDTS; it returns the interval Google asks for, or 0 if the
++// response does not say.
++func (r *rotateAttempt) postRotate(req *http.Request) (time.Duration, *RotateVariantFailure) {
++	resp, failure := r.do(req, "RotateCookies")
++	if failure != nil {
++		return 0, failure
 +	}
-+	defer resp.Body.Close()
-+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-+		return 0, RotateCookiesError{StatusCode: resp.StatusCode}
++	if resp.status != http.StatusOK {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", StatusCode: resp.status}
 +	}
-+	changed := c.mergeRotatedCookies(resp.Cookies())
-+	interval := parseCookieRotateInterval(body)
-+	log.Debug().
-+		Int("status_code", resp.StatusCode).
-+		Strs("changed_cookies", changed).
-+		Dur("next_rotation_in", interval).
-+		Msg("Rotated Google cookies")
-+	if len(changed) > 0 {
-+		c.triggerEvent(&events.AuthTokenRefreshed{})
++	if !resp.gotPSIDTS {
++		return 0, &RotateVariantFailure{Step: "RotateCookies", Reason: "HTTP 200 without a new __Secure-1PSIDTS"}
 +	}
++	interval, _ := parseCookieRotateIntervalOK(resp.body)
 +	return interval, nil
 +}
 +
-+// mergeRotatedCookies stores the .google.com cookies from a RotateCookies
-+// response and returns the names (never the values) of those that changed.
-+// Cookies scoped to accounts.google.com alone and deletions are ignored: the
-+// cookie map is sent to messages.google.com too.
++// do sends a rotation request, stores the cookies a 2xx answer sets, and
++// logs why when the answer is anything but a 200 that renews the session.
++// It never logs cookie values.
++func (r *rotateAttempt) do(req *http.Request, step string) (*rotateResponse, *RotateVariantFailure) {
++	sent := cookieNames(req)
++	res, err := r.http.Do(req)
++	if err != nil {
++		if r.ctx.Err() == nil {
++			r.log.Warn().Err(err).
++				Str("variant", r.variant).
++				Str("step", step).
++				Strs("sent_cookies", sent).
++				Msg("Google cookie rotation request failed")
++		}
++		return nil, &RotateVariantFailure{Step: step, Reason: "request failed: " + err.Error()}
++	}
++	defer res.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(res.Body, 256*1024))
++	setCookies := res.Cookies()
++	resp := &rotateResponse{status: res.StatusCode, body: body}
++	for _, cookie := range setCookies {
++		if cookie.Name == "__Secure-1PSIDTS" && cookie.Value != "" && cookie.MaxAge >= 0 {
++			resp.gotPSIDTS = true
++		}
++	}
++	if res.StatusCode >= 200 && res.StatusCode < 300 {
++		r.changed = appendMissing(r.changed, r.c.mergeRotatedCookies(setCookies)...)
++	}
++	setNames := make([]string, 0, len(setCookies))
++	for _, cookie := range setCookies {
++		setNames = append(setNames, cookie.Name)
++	}
++	if res.StatusCode == http.StatusOK && (step == "RotateCookiesPage" || resp.gotPSIDTS) {
++		r.log.Debug().
++			Str("variant", r.variant).
++			Str("step", step).
++			Strs("sent_cookies", sent).
++			Strs("set_cookies", setNames).
++			Msg("Google cookie rotation request succeeded")
++		return resp, nil
++	}
++	msg := "Google refused cookie rotation request"
++	if res.StatusCode == http.StatusOK {
++		msg = "Google cookie rotation request returned no new __Secure-1PSIDTS"
++	}
++	r.log.Warn().
++		Str("variant", r.variant).
++		Str("step", step).
++		Int("status_code", res.StatusCode).
++		Strs("sent_cookies", sent).
++		Strs("set_cookies", setNames).
++		Str("content_type", res.Header.Get("Content-Type")).
++		Str("location", redactURL(res.Header.Get("Location"))).
++		Str("body", redactBodySnippet(body)).
++		Msg(msg)
++	return resp, nil
++}
++
++// storedCookies returns a copy of the AuthData cookies whose names match.
++func (c *Client) storedCookies(match func(name string) bool) map[string]string {
++	ad := c.AuthData
++	ad.CookiesLock.RLock()
++	defer ad.CookiesLock.RUnlock()
++	cookies := make(map[string]string, len(ad.Cookies))
++	for name, value := range ad.Cookies {
++		if match(name) {
++			cookies[name] = value
++		}
++	}
++	return cookies
++}
++
++// addAccountsCookies adds the cookies a browser sends to accounts.google.com:
++// the .google.com ones from AuthData (not the messages.google.com host-only
++// OSID cookies) and the accounts.google.com ones rotation got back.
++func (c *Client) addAccountsCookies(req *http.Request) {
++	c.cookieRotation.lock.Lock()
++	accounts := make(map[string]string, len(c.cookieRotation.accountsCookies))
++	for name, value := range c.cookieRotation.accountsCookies {
++		accounts[name] = value
++	}
++	c.cookieRotation.lock.Unlock()
++	addCookies(req, accounts)
++	addCookies(req, c.storedCookies(func(name string) bool {
++		return !slices.Contains(messagesHostOnlyCookies, name)
++	}))
++}
++
++// addCookies adds cookies to a request in name order.
++func addCookies(req *http.Request, cookies map[string]string) {
++	names := make([]string, 0, len(cookies))
++	for name := range cookies {
++		names = append(names, name)
++	}
++	slices.Sort(names)
++	for _, name := range names {
++		req.AddCookie(&http.Cookie{Name: name, Value: cookies[name]})
++	}
++}
++
++func cookieNames(req *http.Request) []string {
++	cookies := req.Cookies()
++	names := make([]string, len(cookies))
++	for i, cookie := range cookies {
++		names[i] = cookie.Name
++	}
++	slices.Sort(names)
++	return names
++}
++
++func appendMissing(list []string, items ...string) []string {
++	for _, item := range items {
++		if !slices.Contains(list, item) {
++			list = append(list, item)
++		}
++	}
++	return list
++}
++
++// mergeRotatedCookies stores the cookies from a rotation response and
++// returns the names (never the values) of the AuthData cookies that changed.
++// .google.com cookies go to AuthData, ignoring deletions: that cookie map is
++// sent to messages.google.com too. Cookies scoped to accounts.google.com go
++// to the rotation-only jar.
 +func (c *Client) mergeRotatedCookies(cookies []*http.Cookie) []string {
++	now := time.Now()
++	var accounts, google []*http.Cookie
++	for _, cookie := range cookies {
++		if cookie.Name == "" {
++			continue
++		}
++		switch strings.TrimPrefix(strings.ToLower(cookie.Domain), ".") {
++		case "google.com":
++			google = append(google, cookie)
++		case "", "accounts.google.com":
++			accounts = append(accounts, cookie)
++		}
++	}
++	deleted := func(cookie *http.Cookie) bool {
++		return cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && cookie.Expires.Before(now))
++	}
++
++	if len(accounts) > 0 {
++		c.cookieRotation.lock.Lock()
++		if c.cookieRotation.accountsCookies == nil {
++			c.cookieRotation.accountsCookies = make(map[string]string)
++		}
++		for _, cookie := range accounts {
++			if deleted(cookie) {
++				delete(c.cookieRotation.accountsCookies, cookie.Name)
++			} else {
++				c.cookieRotation.accountsCookies[cookie.Name] = cookie.Value
++			}
++		}
++		c.cookieRotation.lock.Unlock()
++	}
++
 +	ad := c.AuthData
 +	ad.CookiesLock.Lock()
 +	defer ad.CookiesLock.Unlock()
 +	if ad.Cookies == nil {
 +		return nil
 +	}
-+	now := time.Now()
 +	var changed []string
-+	for _, cookie := range cookies {
-+		if cookie.Name == "" || cookie.Value == "" || cookie.MaxAge < 0 {
-+			continue
-+		}
-+		if !cookie.Expires.IsZero() && cookie.Expires.Before(now) {
-+			continue
-+		}
-+		if strings.TrimPrefix(strings.ToLower(cookie.Domain), ".") != "google.com" {
++	for _, cookie := range google {
++		if deleted(cookie) {
 +			continue
 +		}
 +		if ad.Cookies[cookie.Name] != cookie.Value {
@@ -243,34 +667,138 @@ index 0000000..45d183a
 +	return changed
 +}
 +
++// rotatePageParams are the arguments of the init(...) call in the
++// RotateCookiesPage HTML, e.g. init('-1003125446926745412', 504.0, 0.0, 0.0, 600.0).
++type rotatePageParams struct {
++	Token    string
++	OgPID    int64
++	Field3   int64
++	Field4   int64
++	Interval time.Duration
++}
++
++// parseRotateCookiesPage finds the init(...) call in a RotateCookiesPage.
++func parseRotateCookiesPage(page []byte) (rotatePageParams, bool) {
++	match := rotatePageInitRegex.FindSubmatch(page)
++	if match == nil {
++		return rotatePageParams{}, false
++	}
++	nums := make([]float64, 4)
++	for i := range nums {
++		n, err := strconv.ParseFloat(string(match[i+2]), 64)
++		if err != nil {
++			return rotatePageParams{}, false
++		}
++		nums[i] = n
++	}
++	interval := time.Duration(nums[3] * float64(time.Second))
++	if interval <= 0 {
++		interval = defaultCookieRotateInterval
++	}
++	return rotatePageParams{
++		Token:    string(match[1]),
++		OgPID:    int64(nums[0]),
++		Field3:   int64(nums[1]),
++		Field4:   int64(nums[2]),
++		Interval: max(minCookieRotateInterval, min(interval, maxCookieRotateInterval)),
++	}, true
++}
++
++// body is the JSON the page's script POSTs to RotateCookies: a JSPB message
++// with og_pid as field 1, the token (an int64, so a string) as field 2 and
++// the other two init arguments as fields 3 and 4, zero fields left out.
++func (p rotatePageParams) body() string {
++	num := func(n int64) string {
++		if n == 0 {
++			return "null"
++		}
++		return strconv.FormatInt(n, 10)
++	}
++	fields := []string{num(p.OgPID), strconv.Quote(p.Token), num(p.Field3), num(p.Field4)}
++	for len(fields) > 2 && fields[len(fields)-1] == "null" {
++		fields = fields[:len(fields)-1]
++	}
++	return "[" + strings.Join(fields, ",") + "]"
++}
++
 +// parseCookieRotateInterval reads the next rotation interval from a
 +// RotateCookies response, e.g. [["identity.hfcr",600],...], clamped to
 +// 1 minute .. 1 hour, defaulting to 10 minutes.
 +func parseCookieRotateInterval(body []byte) time.Duration {
++	interval, ok := parseCookieRotateIntervalOK(body)
++	if !ok {
++		return defaultCookieRotateInterval
++	}
++	return interval
++}
++
++func parseCookieRotateIntervalOK(body []byte) (time.Duration, bool) {
 +	match := hfcrRegex.FindSubmatch(body)
 +	if match == nil {
-+		return defaultCookieRotateInterval
++		return 0, false
 +	}
 +	seconds, err := strconv.Atoi(string(match[1]))
 +	if err != nil {
-+		return defaultCookieRotateInterval
++		return 0, false
 +	}
 +	interval := time.Duration(seconds) * time.Second
-+	return max(minCookieRotateInterval, min(interval, maxCookieRotateInterval))
++	return max(minCookieRotateInterval, min(interval, maxCookieRotateInterval)), true
++}
++
++// redactBodySnippet returns the start of a response body for the log, on one
++// line, with anything that looks like a token or cookie value replaced.
++func redactBodySnippet(body []byte) string {
++	s := strings.ToValidUTF8(string(body[:min(len(body), 2048)]), "?")
++	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool {
++		return unicode.IsSpace(r) || !unicode.IsPrint(r)
++	}), " ")
++	s = tokenLikeRegex.ReplaceAllString(s, "[redacted]")
++	if len(s) > rotateBodySnippetLength {
++		cut := rotateBodySnippetLength
++		for cut > 0 && !utf8RuneStart(s[cut]) {
++			cut--
++		}
++		s = s[:cut] + "..."
++	}
++	return s
++}
++
++func utf8RuneStart(b byte) bool {
++	return b&0xC0 != 0x80
++}
++
++// redactURL keeps the scheme, host and path of a URL, dropping the query
++// and fragment, which can carry tokens.
++func redactURL(raw string) string {
++	if raw == "" {
++		return ""
++	}
++	parsed, err := url.Parse(raw)
++	if err != nil {
++		return "[unparseable]"
++	}
++	parsed.RawQuery = ""
++	parsed.Fragment = ""
++	parsed.User = nil
++	return parsed.String()
 +}
 diff --git a/pkg/libgm/rotate_test.go b/pkg/libgm/rotate_test.go
 new file mode 100644
-index 0000000..b7cccad
+index 0000000..96dcfb4
 --- /dev/null
 +++ b/pkg/libgm/rotate_test.go
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,449 @@
 +package libgm
 +
 +import (
++	"bytes"
 +	"context"
 +	"io"
 +	"net/http"
 +	"net/http/httptest"
++	"slices"
++	"strings"
++	"sync"
 +	"testing"
 +	"time"
 +
@@ -280,10 +808,27 @@ index 0000000..b7cccad
 +	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 +)
 +
++const testRotatePage = `<!doctype html><html><head><script nonce="abc">` +
++	`var x=1;</script><script src="https://www.gstatic.com/_/mss/boq-identity/_/js/k=boq-identity.IdentityRotateCookiesHttp.en_US.IPPUxdaVc90.2018.O/am=AiAAMA/d=1/rs=AOaEmlEe6ywPr3M-NtnZErGriuIJWtvRMA/m=hfcr"></script>` +
++	`<script nonce="abc">init('-1003125446926745412', 504.0, 0.0, 0.0, 600.0);</script></head><body></body></html>`
++
++var testSessionCookies = map[string]string{
++	"SID": "sid-value", "HSID": "hsid-value", "SSID": "ssid-value", "APISID": "apisid-value", "SAPISID": "sapisid-value",
++	"__Secure-1PSID": "1psid-value", "__Secure-3PSID": "3psid-value",
++	"__Secure-1PSIDTS": "old-1psidts", "__Secure-3PSIDTS": "old-3psidts",
++	"SIDCC": "sidcc-value", "NID": "nid-value",
++	"OSID": "osid-value", "__Secure-OSID": "secure-osid-value",
++}
++
 +func newRotateTestClient(cookies map[string]string) (*Client, *int) {
 +	ad := NewAuthData()
 +	ad.DestRegID = uuid.New()
-+	ad.Cookies = cookies
++	if cookies != nil {
++		ad.Cookies = make(map[string]string, len(cookies))
++		for k, v := range cookies {
++			ad.Cookies[k] = v
++		}
++	}
 +	cli := NewClient(ad, nil, zerolog.Nop())
 +	refreshed := 0
 +	cli.SetEventHandler(func(evt any) {
@@ -294,75 +839,321 @@ index 0000000..b7cccad
 +	return cli, &refreshed
 +}
 +
-+func TestRotateCookies(t *testing.T) {
-+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-+		body, _ := io.ReadAll(r.Body)
-+		if r.Method != http.MethodPost || string(body) != rotateCookiesBody {
-+			t.Errorf("unexpected request %s %q", r.Method, body)
-+		}
-+		if r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != "https://accounts.google.com" {
-+			t.Errorf("unexpected headers %v", r.Header)
-+		}
-+		if r.Header.Get("Authorization") != "" {
-+			t.Errorf("Authorization header should not be sent")
-+		}
-+		if c, err := r.Cookie("__Secure-1PSIDTS"); err != nil || c.Value != "old" {
-+			t.Errorf("missing __Secure-1PSIDTS cookie: %v", err)
-+		}
-+		http.SetCookie(w, &http.Cookie{Name: "__Secure-1PSIDTS", Value: "new", Domain: ".google.com", Path: "/"})
-+		http.SetCookie(w, &http.Cookie{Name: "__Host-1PLSID", Value: "x", Path: "/"})
-+		http.SetCookie(w, &http.Cookie{Name: "SID", Value: "", Domain: ".google.com", MaxAge: -1})
-+		_, _ = io.WriteString(w, ")]}'\n[[\"identity.hfcr\",900],[\"di\",42]]")
-+	}))
-+	defer srv.Close()
-+	oldURL := rotateCookiesURL
-+	rotateCookiesURL = srv.URL
-+	defer func() { rotateCookiesURL = oldURL }()
++type rotateRequest struct {
++	method  string
++	path    string
++	body    string
++	cookies []string
++	header  http.Header
++}
 +
-+	cli, refreshed := newRotateTestClient(map[string]string{"SID": "sid", "SAPISID": "sap", "__Secure-1PSIDTS": "old"})
-+	interval, err := cli.RotateCookies(context.Background())
++// fakeAccounts is an accounts.google.com stand-in. accept decides whether a
++// POST to /RotateCookies rotates the cookies; otherwise it gets status.
++type fakeAccounts struct {
++	t        *testing.T
++	accept   func(r rotateRequest) bool
++	status   int
++	mu       sync.Mutex
++	requests []rotateRequest
++}
++
++func (f *fakeAccounts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	body, _ := io.ReadAll(r.Body)
++	req := rotateRequest{method: r.Method, path: r.URL.Path, body: string(body), header: r.Header.Clone()}
++	for _, c := range r.Cookies() {
++		req.cookies = append(req.cookies, c.Name)
++	}
++	f.mu.Lock()
++	f.requests = append(f.requests, req)
++	f.mu.Unlock()
++	if r.Header.Get("Authorization") != "" {
++		f.t.Errorf("Authorization header sent to accounts.google.com")
++	}
++	switch r.URL.Path {
++	case "/RotateCookiesPage":
++		if r.Method != http.MethodGet || r.URL.RawQuery != rotateCookiesPageQuery {
++			f.t.Errorf("unexpected page request %s %s", r.Method, r.URL)
++		}
++		http.SetCookie(w, &http.Cookie{Name: "__Host-GAPS", Value: "gaps-value", Path: "/", Secure: true})
++		w.Header().Set("Content-Type", "text/html; charset=utf-8")
++		_, _ = io.WriteString(w, testRotatePage)
++	case "/RotateCookies":
++		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != accountsOrigin {
++			f.t.Errorf("unexpected rotate request %s %v", r.Method, r.Header)
++		}
++		if f.accept != nil && f.accept(req) {
++			http.SetCookie(w, &http.Cookie{Name: "__Secure-1PSIDTS", Value: "new-1psidts", Domain: ".google.com", Path: "/"})
++			http.SetCookie(w, &http.Cookie{Name: "__Secure-3PSIDTS", Value: "new-3psidts", Domain: ".google.com", Path: "/"})
++			http.SetCookie(w, &http.Cookie{Name: "__Host-1PLSID", Value: "lsid-value", Path: "/"})
++			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "", Domain: ".google.com", MaxAge: -1})
++			_, _ = io.WriteString(w, ")]}'\n[[\"identity.hfcr\",900],[\"di\",42]]")
++			return
++		}
++		status := f.status
++		if status == 0 {
++			status = http.StatusForbidden
++		}
++		w.Header().Set("Content-Type", "text/html")
++		w.WriteHeader(status)
++		_, _ = io.WriteString(w, "<html><body>Forbidden token AKEyXzVQ8f9qT4rZp2LmN0wB1cD3eF5gH -1003125446926745412</body></html>")
++	default:
++		f.t.Errorf("unexpected path %s", r.URL.Path)
++		w.WriteHeader(http.StatusNotFound)
++	}
++}
++
++func (f *fakeAccounts) take() []rotateRequest {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	reqs := f.requests
++	f.requests = nil
++	return reqs
++}
++
++func startFakeAccounts(t *testing.T, f *fakeAccounts) {
++	f.t = t
++	srv := httptest.NewServer(f)
++	t.Cleanup(srv.Close)
++	oldURL, oldPage := rotateCookiesURL, rotateCookiesPageURL
++	rotateCookiesURL = srv.URL + "/RotateCookies"
++	rotateCookiesPageURL = srv.URL + "/RotateCookiesPage"
++	t.Cleanup(func() { rotateCookiesURL, rotateCookiesPageURL = oldURL, oldPage })
++}
++
++func logContext(buf *bytes.Buffer) context.Context {
++	log := zerolog.New(buf).Level(zerolog.DebugLevel)
++	return log.WithContext(context.Background())
++}
++
++func sameNames(got []string, want ...string) bool {
++	got = slices.Clone(got)
++	want = slices.Clone(want)
++	slices.Sort(got)
++	slices.Sort(want)
++	return slices.Equal(got, want)
++}
++
++func TestRotateCookiesPSIDOnly(t *testing.T) {
++	f := &fakeAccounts{accept: func(r rotateRequest) bool {
++		return r.body == rotateCookiesBody &&
++			sameNames(r.cookies, "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-3PSID", "__Secure-3PSIDTS")
++	}}
++	startFakeAccounts(t, f)
++	cli, refreshed := newRotateTestClient(testSessionCookies)
++	var logs bytes.Buffer
++	interval, err := cli.RotateCookies(logContext(&logs))
 +	if err != nil {
 +		t.Fatalf("RotateCookies: %v", err)
 +	}
 +	if interval != 900*time.Second {
 +		t.Errorf("interval = %v, want 15m", interval)
 +	}
-+	if got := cli.AuthData.Cookies["__Secure-1PSIDTS"]; got != "new" {
-+		t.Errorf("__Secure-1PSIDTS = %q, want new", got)
++	if reqs := f.take(); len(reqs) != 1 {
++		t.Errorf("%d requests, want 1", len(reqs))
 +	}
-+	if got := cli.AuthData.Cookies["SID"]; got != "sid" {
++	if got := cli.AuthData.Cookies["__Secure-1PSIDTS"]; got != "new-1psidts" {
++		t.Errorf("__Secure-1PSIDTS = %q, want new-1psidts", got)
++	}
++	if got := cli.AuthData.Cookies["SID"]; got != "sid-value" {
 +		t.Errorf("SID = %q, deletion should be ignored", got)
 +	}
 +	if _, ok := cli.AuthData.Cookies["__Host-1PLSID"]; ok {
-+		t.Errorf("host-only accounts cookie should not be stored")
++		t.Errorf("host-only accounts cookie should not be stored in AuthData")
++	}
++	if got := cli.cookieRotation.accountsCookies["__Host-1PLSID"]; got != "lsid-value" {
++		t.Errorf("accounts jar __Host-1PLSID = %q", got)
 +	}
 +	if *refreshed != 1 {
 +		t.Errorf("AuthTokenRefreshed fired %d times, want 1", *refreshed)
 +	}
++	if !strings.Contains(logs.String(), `"level":"info","variant":"psid-only"`) ||
++		!strings.Contains(logs.String(), `"message":"Rotated Google cookies"`) {
++		t.Errorf("first success should log at info: %s", logs.String())
++	}
++
++	// Later successes with the same variant log at debug.
++	logs.Reset()
++	cli.lastCookieRotation = time.Time{}
++	if _, err = cli.RotateCookies(logContext(&logs)); err != nil {
++		t.Fatalf("second RotateCookies: %v", err)
++	}
++	if strings.Contains(logs.String(), `"level":"info"`) {
++		t.Errorf("repeat success should not log at info: %s", logs.String())
++	}
 +}
 +
-+func TestRotateCookiesHTTPError(t *testing.T) {
-+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-+		w.WriteHeader(http.StatusUnauthorized)
-+	}))
-+	defer srv.Close()
-+	oldURL := rotateCookiesURL
-+	rotateCookiesURL = srv.URL
-+	defer func() { rotateCookiesURL = oldURL }()
++func TestRotateCookiesBrowserFallback(t *testing.T) {
++	f := &fakeAccounts{accept: func(r rotateRequest) bool {
++		return r.body == `[504,"-1003125446926745412"]` &&
++			slices.Contains(r.cookies, "__Host-GAPS") &&
++			slices.Contains(r.cookies, "SID") &&
++			r.header.Get("Sec-Fetch-Site") == "same-origin" &&
++			strings.Contains(r.header.Get("Referer"), "/RotateCookiesPage?og_pid=504")
++	}}
++	startFakeAccounts(t, f)
++	cli, refreshed := newRotateTestClient(testSessionCookies)
++	var logs bytes.Buffer
++	interval, err := cli.RotateCookies(logContext(&logs))
++	if err != nil {
++		t.Fatalf("RotateCookies: %v", err)
++	}
++	if interval != 900*time.Second {
++		t.Errorf("interval = %v, want 15m", interval)
++	}
++	reqs := f.take()
++	if len(reqs) != 3 || reqs[0].path != "/RotateCookies" || reqs[1].path != "/RotateCookiesPage" || reqs[2].path != "/RotateCookies" {
++		t.Fatalf("unexpected requests %+v", reqs)
++	}
++	page := reqs[1]
++	if page.header.Get("Sec-Fetch-Dest") != "iframe" || page.header.Get("Sec-Fetch-Mode") != "navigate" ||
++		page.header.Get("Sec-Fetch-Site") != "same-site" || page.header.Get("Referer") != "https://messages.google.com/" {
++		t.Errorf("page request lacks browser headers: %v", page.header)
++	}
++	for _, r := range reqs {
++		if slices.Contains(r.cookies, "OSID") || slices.Contains(r.cookies, "__Secure-OSID") {
++			t.Errorf("messages.google.com OSID cookies sent to %s", r.path)
++		}
++	}
++	if cli.cookieRotation.preferred != "browser" {
++		t.Errorf("preferred variant = %q, want browser", cli.cookieRotation.preferred)
++	}
++	if got := cli.AuthData.Cookies["__Secure-1PSIDTS"]; got != "new-1psidts" {
++		t.Errorf("__Secure-1PSIDTS = %q", got)
++	}
++	if _, ok := cli.AuthData.Cookies["__Host-GAPS"]; ok {
++		t.Errorf("__Host-GAPS should stay in the rotation jar")
++	}
++	if *refreshed != 1 {
++		t.Errorf("AuthTokenRefreshed fired %d times, want 1", *refreshed)
++	}
++	out := logs.String()
++	if !strings.Contains(out, `"variant":"psid-only"`) || !strings.Contains(out, `"status_code":403`) ||
++		!strings.Contains(out, `"sent_cookies":["__Secure-1PSID","__Secure-1PSIDTS","__Secure-3PSID","__Secure-3PSIDTS"]`) {
++		t.Errorf("failed variant not logged with status and cookie names: %s", out)
++	}
++	if !strings.Contains(out, `"level":"info","variant":"browser"`) {
++		t.Errorf("browser success should log at info: %s", out)
++	}
 +
-+	cli, refreshed := newRotateTestClient(map[string]string{"SID": "sid"})
-+	_, err := cli.RotateCookies(context.Background())
-+	if rerr, ok := err.(RotateCookiesError); !ok || rerr.StatusCode != http.StatusUnauthorized {
-+		t.Fatalf("err = %v, want RotateCookiesError 401", err)
++	// The browser variant is tried first from now on.
++	if _, err = cli.RotateCookies(context.Background()); err != nil {
++		t.Fatalf("second RotateCookies: %v", err)
++	}
++	reqs = f.take()
++	if len(reqs) != 2 || reqs[0].path != "/RotateCookiesPage" {
++		t.Errorf("second rotation should start with the browser variant: %+v", reqs)
++	}
++}
++
++func TestRotateCookiesLegacyFallback(t *testing.T) {
++	f := &fakeAccounts{accept: func(r rotateRequest) bool {
++		return r.body == legacyRotateCookiesBody && slices.Contains(r.cookies, "OSID")
++	}}
++	startFakeAccounts(t, f)
++	cli, _ := newRotateTestClient(testSessionCookies)
++	if _, err := cli.RotateCookies(context.Background()); err != nil {
++		t.Fatalf("RotateCookies: %v", err)
++	}
++	if cli.cookieRotation.preferred != "legacy" {
++		t.Errorf("preferred variant = %q, want legacy", cli.cookieRotation.preferred)
++	}
++	if n := len(f.take()); n != 5 {
++		t.Errorf("%d requests, want 5 (psid-only, page, browser post, google-domain, legacy)", n)
++	}
++}
++
++func TestRotateCookiesAllFail(t *testing.T) {
++	f := &fakeAccounts{}
++	startFakeAccounts(t, f)
++	cli, refreshed := newRotateTestClient(testSessionCookies)
++	var logs bytes.Buffer
++	_, err := cli.RotateCookies(logContext(&logs))
++	rerr, ok := err.(RotateCookiesError)
++	if !ok {
++		t.Fatalf("err = %v, want RotateCookiesError", err)
++	}
++	var variants []string
++	for _, failure := range rerr.Failures {
++		variants = append(variants, failure.Variant)
++	}
++	if !slices.Equal(variants, []string{"psid-only", "browser", "google-domain", "legacy"}) {
++		t.Errorf("variants tried = %v", variants)
++	}
++	if !slices.Equal(rerr.StatusCodes(), []int{403, 403, 403, 403}) {
++		t.Errorf("status codes = %v", rerr.StatusCodes())
++	}
++	if !strings.Contains(err.Error(), "psid-only: RotateCookies HTTP 403") {
++		t.Errorf("error = %v", err)
 +	}
 +	if *refreshed != 0 {
 +		t.Errorf("AuthTokenRefreshed fired on failure")
++	}
++	out := logs.String()
++	for _, value := range testSessionCookies {
++		if strings.Contains(out, value) {
++			t.Errorf("log contains cookie value %q: %s", value, out)
++		}
++	}
++	for _, secret := range []string{"gaps-value", "AKEyXzVQ8f9qT4rZp2LmN0wB1cD3eF5gH", "1003125446926745412"} {
++		if strings.Contains(out, secret) {
++			t.Errorf("log contains token %q: %s", secret, out)
++		}
++	}
++	if !strings.Contains(out, `"body":"<html><body>Forbidden token [redacted]`) {
++		t.Errorf("redacted body snippet not logged: %s", out)
++	}
++	if !strings.Contains(out, `"variant":"legacy"`) || !strings.Contains(out, `"OSID"`) {
++		t.Errorf("legacy failure should list the cookie names it sent: %s", out)
 +	}
 +
 +	// A failure backs off for at least a minute.
 +	cli.rotateCookiesScheduled(context.Background())
 +	if wait := time.Until(cli.nextCookieRotation); wait < 50*time.Second {
 +		t.Errorf("next rotation in %v, want >= 1m backoff", wait)
++	}
++}
++
++func TestRotateCookiesWithoutNewPSIDTS(t *testing.T) {
++	var calls int
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		calls++
++		if r.URL.Path == "/RotateCookiesPage" {
++			_, _ = io.WriteString(w, testRotatePage)
++			return
++		}
++		http.SetCookie(w, &http.Cookie{Name: "SIDCC", Value: "new-sidcc", Domain: ".google.com", Path: "/"})
++		_, _ = io.WriteString(w, ")]}'\n[[\"identity.hfcr\",600]]")
++	}))
++	defer srv.Close()
++	oldURL, oldPage := rotateCookiesURL, rotateCookiesPageURL
++	rotateCookiesURL, rotateCookiesPageURL = srv.URL+"/RotateCookies", srv.URL+"/RotateCookiesPage"
++	defer func() { rotateCookiesURL, rotateCookiesPageURL = oldURL, oldPage }()
++
++	cli, refreshed := newRotateTestClient(testSessionCookies)
++	_, err := cli.RotateCookies(context.Background())
++	if _, ok := err.(RotateCookiesError); !ok {
++		t.Fatalf("err = %v, want RotateCookiesError", err)
++	}
++	if calls != 5 {
++		t.Errorf("%d requests, want every variant tried", calls)
++	}
++	// SIDCC still changed, so it is saved.
++	if cli.AuthData.Cookies["SIDCC"] != "new-sidcc" || *refreshed != 1 {
++		t.Errorf("SIDCC = %q, refreshed %d", cli.AuthData.Cookies["SIDCC"], *refreshed)
++	}
++}
++
++func TestRotateCookiesRateLimited(t *testing.T) {
++	f := &fakeAccounts{status: http.StatusTooManyRequests}
++	startFakeAccounts(t, f)
++	cli, _ := newRotateTestClient(testSessionCookies)
++	_, err := cli.RotateCookies(context.Background())
++	rerr, ok := err.(RotateCookiesError)
++	if !ok || len(rerr.Failures) != 1 {
++		t.Fatalf("err = %v, want one failure", err)
++	}
++	if n := len(f.take()); n != 1 {
++		t.Errorf("%d requests after 429, want 1", n)
 +	}
 +}
 +
@@ -378,6 +1169,59 @@ index 0000000..b7cccad
 +	qr := NewClient(NewAuthData(), nil, zerolog.Nop())
 +	if qr.canRotateCookies() {
 +		t.Error("QR session should not rotate")
++	}
++}
++
++func TestParseRotateCookiesPage(t *testing.T) {
++	params, ok := parseRotateCookiesPage([]byte(testRotatePage))
++	if !ok {
++		t.Fatal("init(...) not found")
++	}
++	want := rotatePageParams{Token: "-1003125446926745412", OgPID: 504, Interval: 10 * time.Minute}
++	if params != want {
++		t.Errorf("params = %+v, want %+v", params, want)
++	}
++	if body := params.body(); body != `[504,"-1003125446926745412"]` {
++		t.Errorf("body = %s", body)
++	}
++
++	for page, wantBody := range map[string]string{
++		`x.init("123", 504, 0, 7, 300)`:                      `[504,"123",null,7]`,
++		`init(\x27-5\x27,504.0,1.0,0.0,600.0)`:               `[504,"-5",1]`,
++		`init(&#39;42&#39;, 0.0, 0.0, 0.0, 600.0)`:           `[null,"42"]`,
++		"init(\n  '9876543210123456789',\n  504.0, 0, 0, 1)": `[504,"9876543210123456789"]`,
++	} {
++		params, ok := parseRotateCookiesPage([]byte(page))
++		if !ok {
++			t.Errorf("init(...) not found in %s", page)
++			continue
++		}
++		if body := params.body(); body != wantBody {
++			t.Errorf("body for %s = %s, want %s", page, body, wantBody)
++		}
++	}
++	if params, _ := parseRotateCookiesPage([]byte(`init('1', 504.0, 0.0, 0.0, 5.0)`)); params.Interval != time.Minute {
++		t.Errorf("interval %v should be clamped to 1m", params.Interval)
++	}
++	for _, page := range []string{"", "<html>no script</html>", `init('abc', 504, 0, 0, 600)`, `init('1', 504)`} {
++		if _, ok := parseRotateCookiesPage([]byte(page)); ok {
++			t.Errorf("parsed init(...) from %q", page)
++		}
++	}
++}
++
++func TestRotateCookiesRedaction(t *testing.T) {
++	got := redactBodySnippet([]byte("<html>\n  <p>Access   denied</p> SAPISIDHASH 1712345678_0123456789abcdef0123456789abcdef01234567\x00</html>"))
++	want := "<html> <p>Access denied</p> SAPISIDHASH [redacted] </html>"
++	if got != want {
++		t.Errorf("redactBodySnippet = %q, want %q", got, want)
++	}
++	long := redactBodySnippet([]byte(strings.Repeat("ab ", 200)))
++	if len(long) > rotateBodySnippetLength+3 || !strings.HasSuffix(long, "...") {
++		t.Errorf("snippet not truncated: %d bytes", len(long))
++	}
++	if got := redactURL("https://accounts.google.com/ServiceLogin?continue=x&token=secret#frag"); got != "https://accounts.google.com/ServiceLogin" {
++		t.Errorf("redactURL = %q", got)
 +	}
 +}
 +
